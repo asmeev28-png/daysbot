@@ -1,0 +1,12 @@
+services:
+  birthday-bot:
+    build: .
+    container_name: birthday-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - birthday_data:/data
+    # если используете локальный .env, можно не указывать env_file
+
+volumes:
+  birthday_data:
