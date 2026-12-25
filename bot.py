@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dt_time
 from zoneinfo import ZoneInfo
 
 import aiosqlite
@@ -560,7 +560,7 @@ async def post_init(application: Application) -> None:
     # Ежедневно в 09:00 по часовому поясу TZ
     application.job_queue.run_daily(
         send_birthday_greetings,
-        time=datetime.time(hour=9, minute=0, tzinfo=TZ),
+        time=dt_time(hour=9, minute=0, tzinfo=TZ),
         name="birthday_greetings",
     )
     logger.info("Бот запущен, ежедневные поздравления запланированы на 09:00 %s", TZ)
