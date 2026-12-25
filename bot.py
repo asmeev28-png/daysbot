@@ -1,0 +1,597 @@
+import asyncio
+import logging
+import os
+import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import aiosqlite
+import dateparser
+from dotenv import load_dotenv
+from telegram import Update, ChatMember
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ChatMemberHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+DB_PATH = os.getenv("DB_PATH", "data/birthdays.db")
+TZ = ZoneInfo(os.getenv("TZ", "Europe/Moscow"))
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# База данных
+# ---------------------------------------------------------------------------
+
+CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS birthdays (
+    chat_id     INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    username    TEXT,
+    first_name  TEXT,
+    birth_day   INTEGER NOT NULL,
+    birth_month INTEGER NOT NULL,
+    birth_year  INTEGER,
+    updated_at  TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (chat_id, user_id)
+);
+"""
+
+
+async def init_db() -> None:
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(CREATE_TABLE_SQL)
+        await db.commit()
+
+
+async def upsert_birthday(
+    chat_id: int,
+    user_id: int,
+    username: str | None,
+    first_name: str | None,
+    day: int,
+    month: int,
+    year: int | None,
+) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO birthdays (chat_id, user_id, username, first_name,
+                                   birth_day, birth_month, birth_year)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                username   = excluded.username,
+                first_name = excluded.first_name,
+                birth_day  = excluded.birth_day,
+                birth_month = excluded.birth_month,
+                birth_year = excluded.birth_year,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (chat_id, user_id, username, first_name, day, month, year),
+        )
+        await db.commit()
+
+
+async def delete_birthday(chat_id: int, user_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM birthdays WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def get_birthday(chat_id: int, user_id: int) -> aiosqlite.Row | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM birthdays WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        return await cur.fetchone()
+
+
+async def list_birthdays_by_month(chat_id: int, month: int) -> list[aiosqlite.Row]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM birthdays WHERE chat_id = ? AND birth_month = ? "
+            "ORDER BY birth_day",
+            (chat_id, month),
+        )
+        return await cur.fetchall()
+
+
+async def list_nearest(chat_id: int, limit: int = 3) -> list[aiosqlite.Row]:
+    today = datetime.now(TZ).date()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM birthdays WHERE chat_id = ?", (chat_id,)
+        )
+        rows = await cur.fetchall()
+
+    def next_date(row) -> datetime.date:
+        try:
+            d = datetime(today.year, row["birth_month"], row["birth_day"]).date()
+        except ValueError:  # 29 февраля в невисокосный год
+            d = datetime(today.year, 3, 1).date()
+        if d < today:
+            try:
+                d = datetime(today.year + 1, row["birth_month"], row["birth_day"]).date()
+            except ValueError:
+                d = datetime(today.year + 1, 3, 1).date()
+        return d
+
+    rows.sort(key=next_date)
+    return rows[:limit]
+
+
+async def all_chats() -> list[int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT DISTINCT chat_id FROM birthdays")
+        return [r[0] for r in await cur.fetchall()]
+
+
+async def today_birthdays(chat_id: int) -> list[aiosqlite.Row]:
+    now = datetime.now(TZ)
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM birthdays WHERE chat_id = ? "
+            "AND birth_month = ? AND birth_day = ?",
+            (chat_id, now.month, now.day),
+        )
+        return await cur.fetchall()
+
+
+# ---------------------------------------------------------------------------
+# Парсинг даты
+# ---------------------------------------------------------------------------
+
+YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
+
+
+def parse_birthday(text: str) -> tuple[int, int, int | None] | None:
+    """
+    Возвращает (день, месяц, год_или_None).
+    Понимает: 01.01.2001, 01.01, 01.01., 1 января 2001 года, 1 января 2001 г., 1 января.
+    """
+    text = text.strip().rstrip(".")
+    has_year = bool(YEAR_RE.search(text))
+
+    dt = dateparser.parse(
+        text,
+        languages=["ru"],
+        settings={
+            "PREFER_DATES_FROM": "past",
+            "RETURN_AS_TIMEZONE_AWARE": False,
+            "TIMEZONE": "UTC",
+        },
+    )
+    if dt is None:
+        return None
+
+    year = dt.year if has_year else None
+    return dt.day, dt.month, year
+
+
+# ---------------------------------------------------------------------------
+# Вспомогательные функции
+# ---------------------------------------------------------------------------
+
+def is_chat_admin(update: Update) -> bool:
+    """Проверяет, является ли отправитель команды админом чата или глобальным админом бота."""
+    if update.effective_user.id in ADMIN_IDS:
+        return True
+    try:
+        member = asyncio.get_event_loop().run_until_complete(
+            update.effective_chat.get_member(update.effective_user.id)
+        )
+    except Exception:
+        return False
+    return member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+
+
+async def is_admin_async(update: Update) -> bool:
+    if update.effective_user.id in ADMIN_IDS:
+        return True
+    member = await update.effective_chat.get_member(update.effective_user.id)
+    return member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+
+
+def resolve_target_user(update: Update) -> tuple[int, str, str | None] | None:
+    """
+    Определяет пользователя, о котором идёт речь в команде:
+    1) ответ на сообщение → автор сообщения;
+    2) упоминание в тексте → упомянутый пользователь.
+    Возвращает (user_id, display_name, username).
+    """
+    msg = update.effective_message
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        u = msg.reply_to_message.from_user
+        return u.id, u.full_name, u.username
+
+    if msg.entities:
+        for ent in msg.entities:
+            if ent.type == "text_mention" and ent.user:
+                u = ent.user
+                return u.id, u.full_name, u.username
+            if ent.type == "mention":
+                # если просто @username, попробуем найти в БД по username
+                mention_text = msg.text[ent.offset: ent.offset + ent.length]
+                username = mention_text.lstrip("@")
+                # ID неизвестен — вернём только username, дальше ищем в БД
+                return 0, f"@{username}", username
+    return None
+
+
+async def find_user_in_db(chat_id: int, username: str | None = None) -> aiosqlite.Row | None:
+    if not username:
+        return None
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM birthdays WHERE chat_id = ? AND lower(username) = lower(?)",
+            (chat_id, username),
+        )
+        return await cur.fetchone()
+
+
+def format_birthday(row: aiosqlite.Row) -> str:
+    months = [
+        "", "января", "февраля", "марта", "апреля", "мая", "июня",
+        "июля", "августа", "сентября", "октября", "ноября", "декабря",
+    ]
+    s = f"{row['birth_day']} {months[row['birth_month']]}"
+    if row["birth_year"]:
+        s += f" {row['birth_year']} г."
+    return s
+
+
+def user_mention(row_or_user) -> str:
+    """Возвращает HTML-упоминание по user_id или имя."""
+    if isinstance(row_or_user, aiosqlite.Row):
+        uid = row_or_user["user_id"]
+        name = row_or_user["first_name"] or "Участник"
+    else:
+        uid = row_or_user.id
+        name = row_or_user.full_name or "Участник"
+    if uid:
+        return f'<a href="tg://user?id={uid}">{name}</a>'
+    return name
+
+
+# ---------------------------------------------------------------------------
+# Команды
+# ---------------------------------------------------------------------------
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (
+        "🎂 <b>Бот дней рождения</b>\n\n"
+        "Команды:\n"
+        "/set_birthday <дата> — указать или обновить свой день рождения\n"
+        "   Примеры: <code>01.01.2001</code>, <code>01.01</code>, "
+        "<code>1 января 2001 г.</code>, <code>1 января</code>\n"
+        "/delete_birthday — удалить свой день рождения\n"
+        "/birthdays <месяц> — список дней рождения за месяц\n"
+        "   Пример: <code>/birthdays январь</code> или <code>/birthdays 1</code>\n"
+        "/birthday — узнать день рождения участника (ответом на его сообщение "
+        "или с упоминанием)\n"
+        "/nearest — три ближайших дня рождения\n\n"
+        "Администраторы чата могут управлять датами других участников:\n"
+        "/set_birthday_for <участник> <дата> — ответом на сообщение или с упоминанием\n"
+        "/delete_birthday_for <участник> — ответом или с упоминанием"
+    )
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def cmd_set_birthday(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text(
+            "Укажите дату после команды. Например: /set_birthday 1 января 2001 г."
+        )
+        return
+
+    raw = " ".join(context.args)
+    parsed = parse_birthday(raw)
+    if not parsed:
+        await update.message.reply_text(
+            "Не удалось распознать дату. Попробуйте форматы: 01.01.2001, 01.01, "
+            "1 января 2001 года, 1 января."
+        )
+        return
+
+    day, month, year = parsed
+    u = update.effective_user
+    await upsert_birthday(
+        update.effective_chat.id, u.id, u.username, u.full_name, day, month, year
+    )
+    await update.message.reply_text(
+        f"✅ День рождения сохранён: {day:02d}.{month:02d}"
+        + (f".{year}" if year else "")
+    )
+
+
+async def cmd_delete_birthday(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    deleted = await delete_birthday(update.effective_chat.id, update.effective_user.id)
+    if deleted:
+        await update.message.reply_text("🗑 Ваш день рождения удалён из списков.")
+    else:
+        await update.message.reply_text("У вас пока не было сохранённого дня рождения.")
+
+
+async def cmd_birthdays(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Укажите месяц: /birthdays январь или /birthdays 1")
+        return
+
+    raw = " ".join(context.args).lower()
+    month_map = {
+        "январь": 1, "января": 1, "january": 1,
+        "февраль": 2, "февраля": 2, "february": 2,
+        "март": 3, "марта": 3, "march": 3,
+        "апрель": 4, "апреля": 4, "april": 4,
+        "май": 5, "мая": 5, "may": 5,
+        "июнь": 6, "июня": 6, "june": 6,
+        "июль": 7, "июля": 7, "july": 7,
+        "август": 8, "августа": 8, "august": 8,
+        "сентябрь": 9, "сентября": 9, "september": 9,
+        "октябрь": 10, "октября": 10, "october": 10,
+        "ноябрь": 11, "ноября": 11, "november": 11,
+        "декабрь": 12, "декабря": 12, "december": 12,
+    }
+    month = None
+    if raw.isdigit() and 1 <= int(raw) <= 12:
+        month = int(raw)
+    else:
+        month = month_map.get(raw)
+
+    if not month:
+        await update.message.reply_text("Не понял месяц. Используйте название или число от 1 до 12.")
+        return
+
+    rows = await list_birthdays_by_month(update.effective_chat.id, month)
+    if not rows:
+        await update.message.reply_text(f"В этом месяце дней рождения нет.")
+        return
+
+    lines = [f"🎂 <b>Дни рождения в месяце {month}</b>"]
+    for r in rows:
+        lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_birthday(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    target = resolve_target_user(update)
+    if not target:
+        await update.message.reply_text(
+            "Ответьте на сообщение участника или укажите @username после команды."
+        )
+        return
+
+    user_id, display, username = target
+    row = None
+    if user_id:
+        row = await get_birthday(update.effective_chat.id, user_id)
+    if not row and username:
+        row = await find_user_in_db(update.effective_chat.id, username)
+
+    if not row:
+        await update.message.reply_text(f"День рождения {display} не найден.")
+        return
+    await update.message.reply_text(
+        f"🎂 {user_mention(row)} — {format_birthday(row)}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_nearest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    rows = await list_nearest(update.effective_chat.id, 3)
+    if not rows:
+        await update.message.reply_text("В списке пока нет дней рождения.")
+        return
+
+    lines = ["🎂 <b>Три ближайших дня рождения</b>"]
+    for r in rows:
+        lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_set_birthday_for(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await is_admin_async(update):
+        await update.message.reply_text("Только администраторы чата могут это делать.")
+        return
+
+    target = resolve_target_user(update)
+    if not target:
+        await update.message.reply_text(
+            "Ответьте на сообщение участника или укажите @username."
+        )
+        return
+
+    # В аргументах может быть дата; если команда вызвана ответом, args — это дата.
+    if update.message.reply_to_message:
+        raw_date = " ".join(context.args) if context.args else ""
+    else:
+        # если упоминание в тексте, нужно вычесть упоминание из args — упростим:
+        raw_date = " ".join(context.args)
+        # часто пользователь пишет: /set_birthday_for @user 1 января
+        # попробуем найти дату, начиная с первого аргумента, который парсится
+        parts = raw_date.split()
+        for i in range(len(parts)):
+            maybe = " ".join(parts[i:])
+            if parse_birthday(maybe):
+                raw_date = maybe
+                break
+
+    parsed = parse_birthday(raw_date)
+    if not parsed:
+        await update.message.reply_text("Не удалось распознать дату.")
+        return
+
+    day, month, year = parsed
+    user_id, display, username = target
+    if not user_id and username:
+        # если только @username, попробуем найти в БД
+        row = await find_user_in_db(update.effective_chat.id, username)
+        if row:
+            user_id = row["user_id"]
+            display = row["first_name"]
+
+    if not user_id:
+        await update.message.reply_text(
+            "Не удалось определить user_id. Ответьте на сообщение участника."
+        )
+        return
+
+    await upsert_birthday(
+        update.effective_chat.id, user_id, username, display, day, month, year
+    )
+    await update.message.reply_text(
+        f"✅ День рождения для {display} сохранён: {day:02d}.{month:02d}"
+        + (f".{year}" if year else "")
+    )
+
+
+async def cmd_delete_birthday_for(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await is_admin_async(update):
+        await update.message.reply_text("Только администраторы чата могут это делать.")
+        return
+
+    target = resolve_target_user(update)
+    if not target:
+        await update.message.reply_text(
+            "Ответьте на сообщение участника или укажите @username."
+        )
+        return
+
+    user_id, display, username = target
+    row = None
+    if user_id:
+        row = await get_birthday(update.effective_chat.id, user_id)
+    if not row and username:
+        row = await find_user_in_db(update.effective_chat.id, username)
+
+    if not row:
+        await update.message.reply_text("Запись не найдена.")
+        return
+
+    await delete_birthday(update.effective_chat.id, row["user_id"])
+    await update.message.reply_text(f"🗑 День рождения {display} удалён.")
+
+
+# ---------------------------------------------------------------------------
+# Обработка выхода участников
+# ---------------------------------------------------------------------------
+
+def extract_status_change(chat_member_update) -> tuple[bool, bool] | None:
+    """Возвращает (был_ли_участником, стал_ли_участником) или None, если статус не изменился."""
+    status_change = chat_member_update.difference().get("status")
+    if status_change is None:
+        return None
+    old_status, new_status = status_change
+    was_member = old_status in (
+        ChatMember.MEMBER, ChatMember.OWNER, ChatMember.ADMINISTRATOR
+    )
+    is_member = new_status in (
+        ChatMember.MEMBER, ChatMember.OWNER, ChatMember.ADMINISTRATOR
+    )
+    return was_member, is_member
+
+
+async def track_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    result = extract_status_change(update.chat_member)
+    if result is None:
+        return
+    was_member, is_member = result
+    if was_member and not is_member:
+        # участник вышел или исключён
+        user = update.chat_member.new_chat_member.user
+        deleted = await delete_birthday(update.effective_chat.id, user.id)
+        if deleted:
+            logger.info(
+                "Удалена запись дня рождения user_id=%s из чата %s",
+                user.id, update.effective_chat.id,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Ежедневные поздравления
+# ---------------------------------------------------------------------------
+
+async def send_birthday_greetings(context: ContextTypes.DEFAULT_TYPE) -> None:
+    chats = await all_chats()
+    for chat_id in chats:
+        rows = await today_birthdays(chat_id)
+        for row in rows:
+            mention = user_mention(row)
+            text = (
+                f"🎉 Сегодня день рождения у {mention}! "
+                f"Поздравляем с праздником! Желаем крепкого здоровья, счастья, "
+                f"успехов и исполнения всех желаний! 🎂"
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=text, parse_mode=ParseMode.HTML
+                )
+            except Exception as e:
+                logger.warning("Не удалось отправить поздравление в чат %s: %s", chat_id, e)
+
+
+# ---------------------------------------------------------------------------
+# Запуск
+# ---------------------------------------------------------------------------
+
+async def post_init(application: Application) -> None:
+    await init_db()
+    # Ежедневно в 09:00 по часовому поясу TZ
+    application.job_queue.run_daily(
+        send_birthday_greetings,
+        time=datetime.time(hour=9, minute=0, tzinfo=TZ),
+        name="birthday_greetings",
+    )
+    logger.info("Бот запущен, ежедневные поздравления запланированы на 09:00 %s", TZ)
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN не задан")
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("set_birthday", cmd_set_birthday))
+    app.add_handler(CommandHandler("delete_birthday", cmd_delete_birthday))
+    app.add_handler(CommandHandler("birthdays", cmd_birthdays))
+    app.add_handler(CommandHandler("birthday", cmd_birthday))
+    app.add_handler(CommandHandler("nearest", cmd_nearest))
+    app.add_handler(CommandHandler("set_birthday_for", cmd_set_birthday_for))
+    app.add_handler(CommandHandler("delete_birthday_for", cmd_delete_birthday_for))
+
+    # Отслеживание выхода участников
+    app.add_handler(ChatMemberHandler(track_members, ChatMemberHandler.CHAT_MEMBER))
+
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
