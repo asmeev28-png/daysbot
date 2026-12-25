@@ -320,14 +320,6 @@ MONTH_REGEX = {
     12: r"\bдекабр[ьяеюё]?\b",
 }
 
-
-def parse_month_from_text(text: str) -> int | None:
-    t = text.lower()
-    for month, pattern in MONTH_REGEX.items():
-        if re.search(pattern, t):
-            return month
-    return None
-
 # Сообщение должно содержать одно из этих словосочетаний, чтобы бот реагировал
 TRIGGER_PATTERNS = [
     r"\bдр\b",
@@ -345,9 +337,9 @@ def is_dr_trigger(text: str) -> bool:
 
 def parse_month_from_text(text: str) -> int | None:
     t = text.lower()
-    for idx, pat in enumerate(MONTH_PATTERNS, start=1):
-        if pat and re.search(rf"\b{pat}", t):
-            return idx
+    for month, pattern in MONTH_REGEX.items():
+        if re.search(pattern, t):
+            return month
     return None
 
 
