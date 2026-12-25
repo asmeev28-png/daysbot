@@ -165,13 +165,17 @@ YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 
 
 def parse_birthday(text: str) -> tuple[int, int, int | None] | None:
-    """
-    Возвращает (день, месяц, год_или_None).
-    Понимает: 01.01.2001, 01.01, 01.01., 1 января 2001 года, 1 января 2001 г., 1 января.
-    """
     text = text.strip().rstrip(".")
-    has_year = bool(YEAR_RE.search(text))
+    if not text:
+        return None
+    # дата обязана содержать хотя бы одну цифру — иначе «январь» стал бы 1 января
+    if not re.search(r"\d", text):
+        return None
+    # одинокое число («1», «01», «2001») — неоднозначно, не считаем датой
+    if re.fullmatch(r"\d+", text):
+        return None
 
+    has_year = bool(YEAR_RE.search(text))
     dt = dateparser.parse(
         text,
         languages=["ru"],
@@ -183,7 +187,6 @@ def parse_birthday(text: str) -> tuple[int, int, int | None] | None:
     )
     if dt is None:
         return None
-
     year = dt.year if has_year else None
     return dt.day, dt.month, year
 
@@ -278,22 +281,246 @@ def user_mention(row_or_user) -> str:
 # Команды
 # ---------------------------------------------------------------------------
 
-async def cmd_days(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+MONTH_PATTERNS = [
+    "", "январ", "феврал", "март", "апрел", "ма[йя]", "июн",
+    "июл", "август", "сентябр", "октябр", "ноябр", "декабр",
+]
+
+# Сообщение должно содержать одно из этих словосочетаний, чтобы бот реагировал
+TRIGGER_PATTERNS = [
+    r"\bдр\b",
+    r"\bднюх[аиуей]\b",
+    r"\bдень\s+рождения\b",
+    r"\bдня\s+рождения\b",
+    r"\bдни\s+рождения\b",
+]
+
+
+def is_dr_trigger(text: str) -> bool:
+    t = text.lower().strip()
+    return any(re.search(p, t) for p in TRIGGER_PATTERNS)
+
+
+def parse_month_from_text(text: str) -> int | None:
+    t = text.lower()
+    for idx, pat in enumerate(MONTH_PATTERNS, start=1):
+        if pat and re.search(rf"\b{pat}", t):
+            return idx
+    return None
+
+
+def extract_date_from_text(text: str, entities) -> tuple[int, int, int | None] | None:
+    """
+    Убирает из сообщения упоминания и служебные слова, пытается распарсить остаток
+    как дату. Возвращает (day, month, year) или None.
+    """
+    cleaned = text
+    if entities:
+        spans = [
+            (e.offset, e.length)
+            for e in entities
+            if e.type in ("mention", "text_mention")
+        ]
+        for offset, length in sorted(spans, reverse=True):
+            cleaned = cleaned[:offset] + " " + cleaned[offset + length:]
+
+    keywords = [
+        r"\bмой\b", r"\bмо[её]\b", r"\bмоего\b", r"\bмоя\b", r"\bмне\b",
+        r"\bменя\b", r"\bего\b", r"\bеё\b", r"\bих\b",
+        r"\bдр\b", r"\bднюх[аиуей]\b",
+        r"\bдень\s+рождения\b", r"\bдня\s+рождения\b", r"\bдни\s+рождения\b",
+        r"\bудали(ть)?\b", r"\bудаля(ть|й)\b",
+        r"\bустанови(ть)?\b", r"\bпоставь\b", r"\bпоставить\b",
+        r"\bсохрани(ть)?\b", r"\bдобавь\b", r"\bдобавить\b",
+        r"\bзапиши\b", r"\bзаписать\b",
+        r"\bближайшие\b", r"\bближайших\b",
+        r"\bна\b", r"\bу\b",
+    ]
+    for kw in keywords:
+        cleaned = re.sub(kw, " ", cleaned, flags=re.IGNORECASE)
+
+    cleaned = re.sub(r"[!?;:]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    return parse_birthday(cleaned)
+
+
+async def handle_natural(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return
+    # не реагируем на сообщения других ботов
+    if msg.from_user and msg.from_user.is_bot:
+        return
+    # не перехватываем slash-команды
+    if msg.text.startswith("/"):
+        return
+
+    text = msg.text
+    text_lower = text.lower()
+    if not is_dr_trigger(text_lower):
+        return
+
+    chat_id = update.effective_chat.id
+    is_delete = bool(re.search(r"\bудал", text_lower))
+    is_nearest = bool(re.search(r"\bближайш", text_lower))
+    is_mine = bool(re.search(r"\bмой\b|\bмо[её]\b|\bмоего\b", text_lower))
+
+    # Цель — другой участник (если не «мой»)
+    target_user = None  # (user_id, display_name, username)
+    if not is_mine:
+        if msg.reply_to_message and msg.reply_to_message.from_user:
+            u = msg.reply_to_message.from_user
+            target_user = (u.id, u.full_name, u.username)
+        elif msg.entities:
+            for e in msg.entities:
+                if e.type == "text_mention" and e.user:
+                    u = e.user
+                    target_user = (u.id, u.full_name, u.username)
+                    break
+                if e.type == "mention":
+                    uname = text[e.offset:e.offset + e.length].lstrip("@")
+                    row = await find_user_in_db(chat_id, uname)
+                    if row:
+                        target_user = (row["user_id"], row["first_name"], row["username"])
+                    else:
+                        target_user = (0, f"@{uname}", uname)
+                    break
+
+    # 1. Ближайшие
+    if is_nearest:
+        rows = await list_nearest(chat_id, 3)
+        if not rows:
+            await msg.reply_text("В списке пока нет дней рождения.")
+            return
+        lines = ["🎂 <b>Ближайшие дни рождения</b>"]
+        for r in rows:
+            lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
+        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+
+    # 2. Удаление
+    if is_delete:
+        if is_mine:
+            deleted = await delete_birthday(chat_id, update.effective_user.id)
+            await msg.reply_text(
+                "🗑 Ваш день рождения удалён." if deleted
+                else "У вас пока не было сохранённого дня рождения."
+            )
+            return
+        if not target_user:
+            await msg.reply_text("Укажите участника: ответом на его сообщение или @username.")
+            return
+        if not await is_admin_async(update):
+            await msg.reply_text("Только администраторы чата могут удалять чужие дни рождения.")
+            return
+        uid, display, uname = target_user
+        row = await get_birthday(chat_id, uid) if uid else None
+        if not row and uname:
+            row = await find_user_in_db(chat_id, uname)
+        if not row:
+            await msg.reply_text("Запись не найдена.")
+            return
+        await delete_birthday(chat_id, row["user_id"])
+        await msg.reply_text(f"🗑 День рождения {display} удалён.")
+        return
+
+    # 3. Есть дата → сохраняем
+    date_parsed = extract_date_from_text(text, msg.entities)
+    if date_parsed:
+        day, month, year = date_parsed
+        # если не указан другой участник — это свой ДР
+        if is_mine or target_user is None:
+            u = update.effective_user
+            await upsert_birthday(chat_id, u.id, u.username, u.full_name, day, month, year)
+            await msg.reply_text(
+                f"✅ День рождения сохранён: {day:02d}.{month:02d}" + (f".{year}" if year else "")
+            )
+            return
+        # админ меняет ДР другому участнику
+        if not await is_admin_async(update):
+            await msg.reply_text("Только администраторы чата могут менять чужие дни рождения.")
+            return
+        uid, display, uname = target_user
+        if not uid and uname:
+            row = await find_user_in_db(chat_id, uname)
+            if row:
+                uid = row["user_id"]
+                display = row["first_name"]
+        if not uid:
+            await msg.reply_text("Не удалось определить участника. Ответьте на его сообщение.")
+            return
+        await upsert_birthday(chat_id, uid, uname, display, day, month, year)
+        await msg.reply_text(f"✅ День рождения для {display} сохранён.")
+        return
+
+    # 4. Даты нет — показываем
+    if is_mine and target_user is None:
+        row = await get_birthday(chat_id, update.effective_user.id)
+        if row:
+            await msg.reply_text(f"🎂 Ваш день рождения: {format_birthday(row)}")
+        else:
+            await msg.reply_text(
+                "У вас пока нет сохранённого дня рождения.\nНапишите, например: мой др 01.01.2001"
+            )
+        return
+
+    if target_user:
+        uid, display, uname = target_user
+        row = await get_birthday(chat_id, uid) if uid else None
+        if not row and uname:
+            row = await find_user_in_db(chat_id, uname)
+        if not row:
+            await msg.reply_text(f"День рождения {display} не найден.")
+            return
+        await msg.reply_text(
+            f"🎂 {user_mention(row)} — {format_birthday(row)}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    month = parse_month_from_text(text_lower)
+    if month:
+        rows = await list_birthdays_by_month(chat_id, month)
+        if not rows:
+            await msg.reply_text("В этом месяце дней рождения нет.")
+            return
+        lines = [f"🎂 <b>Дни рождения в месяце {month}</b>"]
+        for r in rows:
+            lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
+        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+
+    # 5. Осталось что-то вроде «др» без параметров — покажем ближайшие как дефолт
+    rows = await list_nearest(chat_id, 3)
+    if not rows:
+        await msg.reply_text("В списке пока нет дней рождения.")
+        return
+    lines = ["🎂 <b>Ближайшие дни рождения</b>"]
+    for r in rows:
+        lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
+    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         "🎂 <b>Бот дней рождения</b>\n\n"
-        "Команды:\n"
-        "/set_birthday <дата> — указать или обновить свой день рождения\n"
-        "   Примеры: <code>01.01.2001</code>, <code>01.01</code>, "
-        "<code>1 января 2001 г.</code>, <code>1 января</code>\n"
-        "/delete_birthday — удалить свой день рождения\n"
-        "/birthdays <месяц> — список дней рождения за месяц\n"
-        "   Пример: <code>/birthdays январь</code> или <code>/birthdays 1</code>\n"
-        "/birthday — узнать день рождения участника (ответом на его сообщение "
-        "или с упоминанием)\n"
-        "/nearest — ближайшие дни рождения\n\n"
-        "Администраторы чата могут управлять датами других участников:\n"
-        "/set_birthday_for <участник> <дата> — ответом на сообщение или с упоминанием\n"
-        "/delete_birthday_for <участник> — ответом или с упоминанием"
+        "<b>Просто напишите в чат:</b>\n"
+        "• <code>мой др 01.01.2001</code> — указать/обновить свой день рождения\n"
+        "• <code>у меня др 1 января</code> — тоже подойдёт\n"
+        "• <code>удали мой др</code> — удалить свой день рождения\n"
+        "• <code>др январь</code> — дни рождения за месяц\n"
+        "• <code>др @username</code> — узнать день рождения участника "
+        "(или ответом на его сообщение)\n"
+        "• <code>ближайшие др</code> — Ближайшие дни рождения\n\n"
+        "<b>Администраторы чата могут:</b>\n"
+        "• <code>др @username 01.01.2001</code> — указать день рождения участника\n"
+        "• <code>удали др @username</code> — удалить день рождения участника\n"
+        "(а также ответом на сообщение участника)\n\n"
+        "<b>Форматы дат:</b> 01.01.2001, 01.01, 1 января 2001 г., 1 января\n\n"
+        "<b>Slash-команды (альтернатива):</b>\n"
+        "/set_birthday, /delete_birthday, /birthdays, /birthday, /nearest,\n"
+        "/set_birthday_for, /delete_birthday_for"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -577,8 +804,10 @@ def main() -> None:
         .build()
     )
 
-    app.add_handler(CommandHandler("days", cmd_days))
-    app.add_handler(CommandHandler("help", cmd_days))
+    # Справка — теперь /days (чтобы не пересекаться со /start других ботов)
+    app.add_handler(CommandHandler("days", cmd_help))
+
+    # Slash-команды как альтернатива
     app.add_handler(CommandHandler("set_birthday", cmd_set_birthday))
     app.add_handler(CommandHandler("delete_birthday", cmd_delete_birthday))
     app.add_handler(CommandHandler("birthdays", cmd_birthdays))
@@ -586,6 +815,9 @@ def main() -> None:
     app.add_handler(CommandHandler("nearest", cmd_nearest))
     app.add_handler(CommandHandler("set_birthday_for", cmd_set_birthday_for))
     app.add_handler(CommandHandler("delete_birthday_for", cmd_delete_birthday_for))
+
+    # Естественно-языковые команды (все текстовые сообщения, кроме /команд)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_natural))
 
     # Отслеживание выхода участников
     app.add_handler(ChatMemberHandler(track_members, ChatMemberHandler.CHAT_MEMBER))
