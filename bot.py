@@ -582,7 +582,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>др все</code> или <code>список др</code> — все дни рождения в чате\n"
         "• <code>др @username</code> — узнать день рождения участника "
         "(или ответом на его сообщение)\n"
-        "• <code>ближайшие др</code> — Ближайшие дни рождения\n\n"
+        "• <code>ближайшие др</code> — ближайшие дни рождения\n\n"
         "<b>Администраторы чата могут:</b>\n"
         "• <code>др @username 01.01.2001</code> — указать день рождения участника\n"
         "• <code>удали др @username</code> — удалить день рождения участника\n"
@@ -857,7 +857,7 @@ async def post_init(application: Application) -> None:
     # Ежедневно в 09:00 по часовому поясу TZ
     application.job_queue.run_daily(
         send_birthday_greetings,
-        time=dt_time(hour=9, minute=0, tzinfo=TZ),
+        time=dt_time(hour=3, minute=0, tzinfo=TZ),
         name="birthday_greetings",
     )
     logger.info("Бот запущен, ежедневные поздравления запланированы на 09:00 %s", TZ)
