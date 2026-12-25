@@ -278,7 +278,7 @@ def user_mention(row_or_user) -> str:
 # Команды
 # ---------------------------------------------------------------------------
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_days(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         "🎂 <b>Бот дней рождения</b>\n\n"
         "Команды:\n"
@@ -290,7 +290,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "   Пример: <code>/birthdays январь</code> или <code>/birthdays 1</code>\n"
         "/birthday — узнать день рождения участника (ответом на его сообщение "
         "или с упоминанием)\n"
-        "/nearest — три ближайших дня рождения\n\n"
+        "/nearest — ближайшие дни рождения\n\n"
         "Администраторы чата могут управлять датами других участников:\n"
         "/set_birthday_for <участник> <дата> — ответом на сообщение или с упоминанием\n"
         "/delete_birthday_for <участник> — ответом или с упоминанием"
@@ -404,7 +404,7 @@ async def cmd_nearest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("В списке пока нет дней рождения.")
         return
 
-    lines = ["🎂 <b>Три ближайших дня рождения</b>"]
+    lines = ["🎂 <b>Ближайшие дни рождения</b>"]
     for r in rows:
         lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
@@ -577,8 +577,8 @@ def main() -> None:
         .build()
     )
 
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("days", cmd_days))
+    app.add_handler(CommandHandler("help", cmd_days))
     app.add_handler(CommandHandler("set_birthday", cmd_set_birthday))
     app.add_handler(CommandHandler("delete_birthday", cmd_delete_birthday))
     app.add_handler(CommandHandler("birthdays", cmd_birthdays))
