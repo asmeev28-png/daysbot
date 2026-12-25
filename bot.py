@@ -165,16 +165,39 @@ YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 
 
 def parse_birthday(text: str) -> tuple[int, int, int | None] | None:
-    text = text.strip().rstrip(".")
+    text = text.strip().rstrip(".,;:!? ")
     if not text:
         return None
-    # дата обязана содержать хотя бы одну цифру — иначе «январь» стал бы 1 января
     if not re.search(r"\d", text):
         return None
-    # одинокое число («1», «01», «2001») — неоднозначно, не считаем датой
     if re.fullmatch(r"\d+", text):
         return None
 
+    # 1. Числовой формат: dd.mm, dd.mm.yyyy, dd/mm, dd-mm, dd mm yyyy
+    m = re.fullmatch(
+        r"(\d{1,2})[\s./\-]+(\d{1,2})(?:[\s./\-]+(\d{2,4}))?",
+        text,
+    )
+    if m:
+        day = int(m.group(1))
+        month = int(m.group(2))
+        year = None
+        if m.group(3):
+            year = int(m.group(3))
+            if year < 100:
+                year += 2000 if year < 30 else 1900
+        try:
+            datetime(year or 2000, month, day)  # 2000 — високосный, для валидации 29.02
+        except ValueError:
+            return None
+        return day, month, year
+
+    # 2. Строка только из цифр и разделителей — не отдаём dateparser,
+    #    иначе он начнёт угадывать время
+    if re.fullmatch(r"[\d\s.,/\-]+", text):
+        return None
+
+    # 3. Словесные даты: «1 января 2001 г.», «1 января»
     has_year = bool(YEAR_RE.search(text))
     dt = dateparser.parse(
         text,
@@ -183,6 +206,7 @@ def parse_birthday(text: str) -> tuple[int, int, int | None] | None:
             "PREFER_DATES_FROM": "past",
             "RETURN_AS_TIMEZONE_AWARE": False,
             "TIMEZONE": "UTC",
+            "DATE_ORDER": "DMY",
         },
     )
     if dt is None:
@@ -281,10 +305,28 @@ def user_mention(row_or_user) -> str:
 # Команды
 # ---------------------------------------------------------------------------
 
-MONTH_PATTERNS = [
-    "", "январ", "феврал", "март", "апрел", "ма[йя]", "июн",
-    "июл", "август", "сентябр", "октябр", "ноябр", "декабр",
-]
+MONTH_REGEX = {
+    1:  r"\bянвар[ьяеюё]?\b",
+    2:  r"\bфеврал[ьяеюё]?\b",
+    3:  r"\bмарт(?:а|е|у|ом)?\b",
+    4:  r"\bапрел[ьяеюё]?\b",
+    5:  r"\bма[йяе]\b",
+    6:  r"\bиюн[ьяеюё]?\b",
+    7:  r"\bиюл[ьяеюё]?\b",
+    8:  r"\bавгуст(?:а|е|у|ом)?\b",
+    9:  r"\bсентябр[ьяеюё]?\b",
+    10: r"\bоктябр[ьяеюё]?\b",
+    11: r"\bноябр[ьяеюё]?\b",
+    12: r"\bдекабр[ьяеюё]?\b",
+}
+
+
+def parse_month_from_text(text: str) -> int | None:
+    t = text.lower()
+    for month, pattern in MONTH_REGEX.items():
+        if re.search(pattern, t):
+            return month
+    return None
 
 # Сообщение должно содержать одно из этих словосочетаний, чтобы бот реагировал
 TRIGGER_PATTERNS = [
@@ -345,6 +387,15 @@ def extract_date_from_text(text: str, entities) -> tuple[int, int, int | None] |
         return None
     return parse_birthday(cleaned)
 
+async def list_all(chat_id: int) -> list[aiosqlite.Row]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM birthdays WHERE chat_id = ? "
+            "ORDER BY birth_month, birth_day, first_name",
+            (chat_id,),
+        )
+        return await cur.fetchall()
 
 async def handle_natural(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
@@ -398,6 +449,19 @@ async def handle_natural(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         for r in rows:
             lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
         await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+        
+    # 2. Все дни рождения
+    is_all = bool(re.search(r"\bвсе\w*|\bсписок|\bполн\w*", text_lower))
+    if is_all:
+        rows = await list_all(chat_id)
+        if not rows:
+            await msg.reply_text("В списке пока нет дней рождения.")
+            return
+        lines = ["🎂 <b>Все дни рождения</b>"]
+        for r in rows:
+            lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
+        await send_lines(msg, lines)
         return
 
     # 2. Удаление
@@ -502,6 +566,19 @@ async def handle_natural(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         lines.append(f"• {user_mention(r)} — {format_birthday(r)}")
     await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
+async def send_lines(msg, lines: list[str], limit: int = 4000) -> None:
+    """Отправляет строки, разбивая на несколько сообщений при превышении лимита."""
+    chunk: list[str] = []
+    size = 0
+    for line in lines:
+        if size + len(line) + 1 > limit and chunk:
+            await msg.reply_text("\n".join(chunk), parse_mode=ParseMode.HTML)
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 1
+    if chunk:
+        await msg.reply_text("\n".join(chunk), parse_mode=ParseMode.HTML)
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         "🎂 <b>Бот дней рождения</b>\n\n"
@@ -510,6 +587,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>у меня др 1 января</code> — тоже подойдёт\n"
         "• <code>удали мой др</code> — удалить свой день рождения\n"
         "• <code>др январь</code> — дни рождения за месяц\n"
+        "• <code>др все</code> или <code>список др</code> — все дни рождения в чате\n"
         "• <code>др @username</code> — узнать день рождения участника "
         "(или ответом на его сообщение)\n"
         "• <code>ближайшие др</code> — Ближайшие дни рождения\n\n"
