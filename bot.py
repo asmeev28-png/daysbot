@@ -573,8 +573,8 @@ async def send_lines(msg, lines: list[str], limit: int = 4000) -> None:
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
-        "🎂 <b>Бот дней рождения</b>\n\n"
-        "<b>Просто напишите в чат:</b>\n"
+        "🎉 <b>Бот дней рождения</b>\n\n"
+        "<b>Просто напиши в чат:</b>\n"
         "• <code>мой др 01.01.2001</code> — указать/обновить свой день рождения\n"
         "• <code>у меня др 1 января</code> — тоже подойдёт\n"
         "• <code>удали мой др</code> — удалить свой день рождения\n"
@@ -587,10 +587,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>др @username 01.01.2001</code> — указать день рождения участника\n"
         "• <code>удали др @username</code> — удалить день рождения участника\n"
         "(а также ответом на сообщение участника)\n\n"
-        "<b>Форматы дат:</b> 01.01.2001, 01.01, 1 января 2001 г., 1 января\n\n"
-        "<b>Slash-команды (альтернатива):</b>\n"
-        "/set_birthday, /delete_birthday, /birthdays, /birthday, /nearest,\n"
-        "/set_birthday_for, /delete_birthday_for"
+        "<b>Форматы дат:</b> 01.01.2001, 01.01, 1 января 2001 г., 1 января\n\n"        
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -857,10 +854,10 @@ async def post_init(application: Application) -> None:
     # Ежедневно в 09:00 по часовому поясу TZ
     application.job_queue.run_daily(
         send_birthday_greetings,
-        time=dt_time(hour=3, minute=0, tzinfo=TZ),
+        time=dt_time(hour=0, minute=1, tzinfo=TZ),
         name="birthday_greetings",
     )
-    logger.info("Бот запущен, ежедневные поздравления запланированы на 09:00 %s", TZ)
+    logger.info("Бот запущен, ежедневные поздравления запланированы на 00:01 %s", TZ)
 
 
 def main() -> None:
